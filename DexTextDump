@@ -1,0 +1,396 @@
+local CONFIG = {
+	INTERVAL = 1, FRAME_BUDGET = 0.008, SPY = true, SCRIPTS = true, ALL_PROPERTIES = true,
+	MAX_FILE = 80000, MAX_VALUE = 2000, MAX_VARIANTS = 30,
+	API_URL = "https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/Mini-API-Dump.json",
+	SERVICES = {"Workspace", "Players", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "Teams", "SoundService", "TextChatService"},
+	SKIP_SOURCE = {PlayerModule = true, RbxCharacterSounds = true},
+}
+assert(writefile, "[DexTextDump] this executor has no writefile")
+local env = getgenv and getgenv() or shared
+if env.DexDump then env.DexDump.stop() end
+local running, connections = true, {}
+env.DexDump = {stop = function() running = false for _, connection in connections do connection:Disconnect() end table.clear(connections) end}
+local HttpService, CollectionService, CoreGui = game:GetService("HttpService"), game:GetService("CollectionService"), game:GetService("CoreGui")
+local localPlayer = game:GetService("Players").LocalPlayer
+local okRRS, RobloxStorage = pcall(game.GetService, game, "RobloxReplicatedStorage")
+local function internal(obj) return obj:IsDescendantOf(CoreGui) or okRRS and RobloxStorage and obj:IsDescendantOf(RobloxStorage) end
+local FOLDER = "DexDump_" .. game.PlaceId
+pcall(makefolder, FOLDER)
+local CLASS_INFO = {
+	Folder = "container that groups objects", Model = "several objects forming one thing", Part = "basic 3D block", MeshPart = "3D object with a mesh shape", UnionOperation = "merged parts", SpawnLocation = "player spawn point", Terrain = "ground and water", Camera = "view camera",
+	Script = "server code (unless RunContext = Client)", LocalScript = "code running on the player's device", ModuleScript = "reusable code loaded with require()",
+	RemoteEvent = "one-way message between client and server", UnreliableRemoteEvent = "fast client-server message that may be dropped", RemoteFunction = "client-server request that waits for a reply", BindableEvent = "one-way message between scripts on the same side", BindableFunction = "request between scripts on the same side",
+	IntValue = "stores an integer", NumberValue = "stores a number", StringValue = "stores text", BoolValue = "stores true/false", ObjectValue = "stores a reference to an object",
+	Humanoid = "character health and movement", Animator = "plays animations", Animation = "animation asset reference", Tool = "item the player can hold", ProximityPrompt = "interaction shown when the player is near", ClickDetector = "detects clicks on an object", TouchTransmitter = "marks a part with a Touched listener",
+	ScreenGui = "on-screen UI layer", Frame = "UI box", ScrollingFrame = "scrollable UI box", TextLabel = "UI text", TextButton = "text button", TextBox = "text input", ImageLabel = "UI image", ImageButton = "image button", Sound = "audio", Player = "a player", Backpack = "player's tool inventory",
+}
+local CLASSES = {RemoteEvent = "FireServer", UnreliableRemoteEvent = "FireServer", RemoteFunction = "InvokeServer", BindableEvent = "Fire", BindableFunction = "Invoke"}
+local LP = 'game:GetService("Players").LocalPlayer'
+local BUTTON = {"firesignal($.MouseButton1Click)", "firesignal($.MouseButton1Down)", "firesignal($.Activated)", "for _, c in getconnections($.Activated) do c:Fire() end"}
+local WAYS = {
+	RemoteEvent = {"$:FireServer(...)", "$.FireServer($, ...)", "firesignal($.OnClientEvent, ...)", "for _, c in getconnections($.OnClientEvent) do c:Fire(...) end"},
+	RemoteFunction = {"local result = $:InvokeServer(...)", "local result = $.InvokeServer($, ...)", 'local result = getcallbackvalue($, "OnClientInvoke")(...)'},
+	BindableEvent = {"$:Fire(...)", "$.Fire($, ...)", "firesignal($.Event, ...)", "for _, c in getconnections($.Event) do c:Fire(...) end"},
+	BindableFunction = {"local result = $:Invoke(...)", "local result = $.Invoke($, ...)", 'local result = getcallbackvalue($, "OnInvoke")(...)'},
+	ProximityPrompt = {"fireproximityprompt($)", "$:InputHoldBegin() task.wait($.HoldDuration) $:InputHoldEnd()", `firesignal($.Triggered, {LP})`},
+	ClickDetector = {"fireclickdetector($)", 'fireclickdetector($, 0, "RightMouseClick")', `firesignal($.MouseClick, {LP})`},
+	TouchTransmitter = {`firetouchinterest({LP}.Character.HumanoidRootPart, $.Parent, 0)`, `firetouchinterest({LP}.Character.HumanoidRootPart, $.Parent, 1)`},
+	Tool = {`{LP}.Character.Humanoid:EquipTool($)`, "$:Activate()", "firesignal($.Activated)"},
+	TextBox = {'$.Text = "text"', "firesignal($.FocusLost, true)"},
+	TextButton = BUTTON, ImageButton = BUTTON,
+}
+WAYS.UnreliableRemoteEvent = WAYS.RemoteEvent
+local SIGNALS = {RemoteEvent = {"OnClientEvent"}, UnreliableRemoteEvent = {"OnClientEvent"}, BindableEvent = {"Event"}, ProximityPrompt = {"Triggered"}, ClickDetector = {"MouseClick"}, Tool = {"Activated"}, TextBox = {"FocusLost"}, TextButton = {"Activated", "MouseButton1Click"}, ImageButton = {"Activated", "MouseButton1Click"}}
+local HELP = [==["..." means your own arguments. Real values seen in game are in 03_calls.
+Objects without a parent:
+local function getNil(name, class) for _, v in getnilinstances() do if v.Name == name and v.ClassName == class then return v end end end
+Intercept outgoing calls (Remote = any path below):
+local old; old = hookmetamethod(game, "__namecall", function(self, ...) if self == Remote and getnamecallmethod() == "FireServer" then print(...) end return old(self, ...) end)
+local oldFire; oldFire = hookfunction(Remote.FireServer, function(self, ...) if self == Remote then print(...) end return oldFire(self, ...) end)
+Block a call: return inside the hook without calling the old function.
+Change arguments: return old(self, newArgument)
+Listen to incoming events: Remote.OnClientEvent:Connect(function(...) print(...) end)
+Wrap an incoming callback: local callback = getcallbackvalue(Remote, "OnClientInvoke"); Remote.OnClientInvoke = function(...) print(...) return callback(...) end
+Repeat a call: while task.wait(1) do Remote:FireServer() end]==]
+local function try(f, ...) local ok, result = pcall(f, ...) if ok then return result end return nil end
+local function get(obj, key) return obj[key] end
+local function kids(obj) return try(function() return obj:GetChildren() end) or {} end
+local function sorted(map) local keys = {} for key in map do keys[#keys + 1] = key end table.sort(keys) return keys end
+local ESCAPES = {['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t"}
+local function clip(s) return #s > CONFIG.MAX_VALUE and s:sub(1, CONFIG.MAX_VALUE) .. "...(cut)" or s end
+local function quote(s) return '"' .. clip(s):gsub('[%c"\\]', function(c) return ESCAPES[c] or string.format("\\%03d", c:byte()) end) .. '"' end
+local KEYWORDS = " and break do else elseif end false for function if in local nil not or repeat return then true until while "
+local function path(obj)
+	if obj == game then return "game" end
+	if obj == localPlayer then return LP end
+	if obj == localPlayer.Character then return LP .. ".Character" end
+	local parent, name = obj.Parent, obj.Name
+	if parent == game then return "game:GetService(" .. quote(obj.ClassName) .. ")" end
+	if not parent then return "getNil(" .. quote(name) .. ", " .. quote(obj.ClassName) .. ")" end
+	local plain = name:match("^[%a_][%w_]*$") and not KEYWORDS:find(" " .. name .. " ", 1, true)
+	return path(parent) .. (plain and "." .. name or "[" .. quote(name) .. "]")
+end
+local function num(n) if n ~= n then return "0/0" end if n == math.huge then return "math.huge" end if n == -math.huge then return "-math.huge" end return (string.format("%.14g", n)) end
+local function nums(...) local list = {...} for i, n in list do list[i] = num(n) end return table.concat(list, ", ") end
+local function code(v, depth, seen)
+	local kind = typeof(v)
+	if kind == "nil" or kind == "boolean" or kind == "EnumItem" then return tostring(v) end
+	if kind == "number" then return num(v) end
+	if kind == "string" then return quote(v) end
+	if kind == "Instance" then return path(v) end
+	if kind == "Vector3" then return `Vector3.new({nums(v.X, v.Y, v.Z)})` end
+	if kind == "Vector2" then return `Vector2.new({nums(v.X, v.Y)})` end
+	if kind == "CFrame" then return `CFrame.new({nums(v:GetComponents())})` end
+	if kind == "Color3" then return `Color3.new({nums(v.R, v.G, v.B)})` end
+	if kind == "UDim" then return `UDim.new({nums(v.Scale, v.Offset)})` end
+	if kind == "UDim2" then return `UDim2.new({nums(v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)})` end
+	if kind == "BrickColor" then return `BrickColor.new({quote(v.Name)})` end
+	if kind == "NumberRange" then return `NumberRange.new({nums(v.Min, v.Max)})` end
+	if kind ~= "table" then return `nil --[[{kind}: {clip(tostring(v))}]]` end
+	depth, seen = depth or 0, seen or {}
+	if depth > 5 or seen[v] then return "{}" end
+	seen[v] = true
+	local out, n = {}, 0
+	for key, value in next, v do
+		n += 1
+		if n > 200 then out[#out + 1] = "--[[more]]" break end
+		out[#out + 1] = (key == n and "" or "[" .. code(key, depth + 1, seen) .. "] = ") .. code(value, depth + 1, seen)
+	end
+	seen[v] = nil
+	return "{" .. table.concat(out, ", ") .. "}"
+end
+local api = {}
+pcall(function() for _, class in HttpService:JSONDecode(game:HttpGet(CONFIG.API_URL)).Classes do api[class.Name] = class end end)
+local FALLBACK = ("Position Size CFrame Anchored CanCollide Transparency Color Material Value Text PlaceholderText Visible Enabled RunContext PrimaryPart Health MaxHealth WalkSpeed JumpPower ActionText ObjectText HoldDuration MaxActivationDistance SoundId AnimationId MeshId TextureID Image ToolTip RequiresHandle"):split(" ")
+local IGNORED = {Parent = true, Name = true, ClassName = true, className = true, Source = true}
+local function usable(member)
+	local tags, security = member.Tags or {}, member.Security
+	if table.find(tags, "Hidden") or table.find(tags, "NotScriptable") or table.find(tags, "Deprecated") then return false end
+	return security == "None" or type(security) == "table" and security.Read == "None"
+end
+local propCache = {}
+local function propsOf(class)
+	if not CONFIG.ALL_PROPERTIES or not api[class] then return FALLBACK end
+	if not propCache[class] then
+		local list, entry = {}, api[class]
+		while entry do
+			for _, member in entry.Members do if member.MemberType == "Property" and usable(member) and not IGNORED[member.Name] then list[#list + 1] = member.Name end end
+			entry = api[entry.Superclass]
+		end
+		table.sort(list)
+		propCache[class] = list
+	end
+	return propCache[class]
+end
+local function describe(obj)
+	local fields = {}
+	for _, prop in propsOf(obj.ClassName) do local ok, value = pcall(get, obj, prop) if ok and value ~= nil then fields[#fields + 1] = prop .. "=" .. code(value) end end
+	local attributes = try(function() return obj:GetAttributes() end) or {}
+	for _, key in sorted(attributes) do fields[#fields + 1] = "@" .. key .. "=" .. code(attributes[key]) end
+	local tags = try(function() return CollectionService:GetTags(obj) end) or {}
+	if #tags > 0 then fields[#fields + 1] = "Tags=" .. table.concat(tags, ",") end
+	return (obj.Name:gsub("%c", " ")) .. " [" .. obj.ClassName .. "]" .. (#fields > 0 and " {" .. table.concat(fields, "; ") .. "}" or "")
+end
+local lastYield = os.clock()
+local function pause() if not running then error("stopped", 0) end if os.clock() - lastYield > CONFIG.FRAME_BUDGET then task.wait() lastYield = os.clock() end end
+local written = {}
+local function split(blocks)
+	local parts, buffer, size, limit = {}, {}, 0, CONFIG.MAX_FILE
+	local function flush() if #buffer > 0 then parts[#parts + 1] = table.concat(buffer, "\n") buffer, size = {}, 0 end end
+	for _, block in blocks do
+		if size + #block + 1 > limit then flush() end
+		while #block > limit do
+			local cut = block:sub(1, limit):match("^.*()\n")
+			if not cut or cut < limit / 2 then cut = limit while cut > 1 and (block:byte(cut + 1) or 0) >= 128 and (block:byte(cut + 1) or 0) < 192 do cut -= 1 end end
+			parts[#parts + 1] = block:sub(1, cut)
+			block = block:sub(cut + 1)
+		end
+		buffer[#buffer + 1] = block
+		size += #block + 1
+	end
+	flush()
+	return parts
+end
+local function save(name, title, blocks)
+	local parts = split(blocks)
+	local function file(i) return `{FOLDER}/{name}_{i}.txt` end
+	for i, text in parts do local content = `### {title} (part {i}/{#parts})\n{text}` if written[file(i)] ~= content then writefile(file(i), content) written[file(i)] = content end end
+	local i = #parts + 1
+	while isfile and delfile and isfile(file(i)) do delfile(file(i)) written[file(i)] = nil i += 1 end
+end
+local groups, order, dirty = {}, {}, true
+local function record(direction, obj, method, args, from)
+	pcall(function()
+		if not CLASSES[obj.ClassName] or internal(obj) then return end
+		local list = {}
+		for i = 1, args.n do list[i] = code(args[i]) end
+		local target, joined = path(obj), table.concat(list, ", ")
+		local text = `{target}:{method}({joined})`
+		if direction == "Returned" then
+			text = `returned: {joined}`
+		elseif method == "OnClientEvent" or method == "Event" then
+			text = `firesignal({target}.{method}{args.n > 0 and ", " or ""}{joined})`
+		elseif method == "OnClientInvoke" or method == "OnInvoke" then text = `getcallbackvalue({target}, "{method}")({joined})` end
+		local key = direction .. method .. target
+		local group = groups[key]
+		if not group then group = {title = `== {direction} {method} {target}`, list = {}, total = 0} groups[key] = group order[#order + 1] = group end
+		group.total += 1
+		dirty = true
+		local now = os.date("%X")
+		for _, call in group.list do if call.code == text then call.count += 1 call.last = now return end end
+		local source = typeof(from) == "Instance" and path(from) or from or "-"
+		table.insert(group.list, {code = text, count = 1, first = now, last = now, from = source})
+		if #group.list > CONFIG.MAX_VARIANTS then table.remove(group.list, 1) end
+	end)
+end
+local function saveCalls()
+	local blocks = {}
+	for _, group in order do
+		local lines = {`{group.title} (total {group.total})`}
+		for _, call in group.list do lines[#lines + 1] = `x{call.count} first {call.first} last {call.last} from {call.from}\n{call.code}` end
+		blocks[#blocks + 1] = table.concat(lines, "\n")
+	end
+	save("03_calls", "Captured calls", #blocks > 0 and blocks or {CONFIG.SPY and "No calls captured yet." or "Spy is off."})
+end
+local ours, watched = setmetatable({}, {__mode = "k"}), setmetatable({}, {__mode = "k"})
+local function watch(obj)
+	local class = obj.ClassName
+	local signal = class == "BindableEvent" and "Event" or (class == "RemoteEvent" or class == "UnreliableRemoteEvent") and "OnClientEvent"
+	if signal then
+		if watched[obj] then return end
+		local function listener(...) record("Incoming", obj, signal, table.pack(...)) end
+		watched[obj], ours[listener] = true, true
+		connections[#connections + 1] = obj[signal]:Connect(listener)
+	elseif getcallbackvalue then
+		local member = class == "RemoteFunction" and "OnClientInvoke" or "OnInvoke"
+		local callback = getcallbackvalue(obj, member)
+		if type(callback) ~= "function" or ours[callback] or watched[obj] == callback then return end
+		local function detour(...) if running then task.defer(record, "Incoming", obj, member, table.pack(...)) end return callback(...) end
+		ours[detour] = true
+		obj[member] = detour
+		watched[obj] = getcallbackvalue(obj, member)
+	end
+end
+local METHODS = {FireServer = true, fireServer = true, InvokeServer = true, invokeServer = true, Fire = true, Invoke = true}
+local function outgoing(original, self, method, ...)
+	if not running or typeof(self) ~= "Instance" then return original(self, ...) end
+	local from = checkcaller and checkcaller() and "executor" or getcallingscript and getcallingscript()
+	task.defer(record, "Outgoing", self, method, table.pack(...), from)
+	if method ~= "InvokeServer" and method ~= "invokeServer" and method ~= "Invoke" then return original(self, ...) end
+	local result = table.pack(original(self, ...))
+	task.defer(record, "Returned", self, method, result, from)
+	return table.unpack(result, 1, result.n)
+end
+if CONFIG.SPY then
+	if hookmetamethod and getnamecallmethod and newcclosure then
+		local old
+		old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if METHODS[method] then return outgoing(old, self, method, ...) end
+			return old(self, ...)
+		end))
+	end
+	local hooked = {}
+	for class, method in CLASSES do
+		pcall(function()
+			local target, old = Instance.new(class)[method], nil
+			if hooked[target] then return end
+			hooked[target] = true
+			old = hookfunction(target, newcclosure(function(self, ...) return outgoing(old, self, method, ...) end))
+		end)
+	end
+	connections[#connections + 1] = game.DescendantAdded:Connect(function(obj) pcall(function() if CLASSES[obj.ClassName] and not internal(obj) then watch(obj) end end) end)
+end
+local function unique(source, ...)
+	local list, seen = {}, {}
+	for _, pattern in {...} do for a, b in source:gmatch(pattern) do local value = a .. (b or "") if not seen[value] then seen[value] = true list[#list + 1] = value end end end
+	return #list > 0 and table.concat(list, ", ") or "-"
+end
+local function sourceOf(obj)
+	local source = try(get, obj, "Source")
+	if type(source) == "string" and source ~= "" then return source end
+	if obj.ClassName == "Script" and try(function() return obj.RunContext.Name end) ~= "Client" then return nil, "server script: its source never reaches the client" end
+	if not decompile then return nil, "this executor has no decompile" end
+	local ok, result = pcall(decompile, obj)
+	if ok and type(result) == "string" then return result end
+	return nil, "decompile failed: " .. tostring(result)
+end
+local scriptCache = setmetatable({}, {__mode = "k"})
+local function analyse(obj)
+	if not scriptCache[obj] then
+		local source, reason = sourceOf(obj)
+		if not source then scriptCache[obj] = {body = reason} return scriptCache[obj] end
+		local _, breaks = source:gsub("\n", "")
+		scriptCache[obj] = {source = source, body = table.concat({
+			`Lines: {breaks + 1} | Bytes: {#source}`,
+			"Functions: " .. unique(source, "function%s+([%a_][%w_%.:]*%s*%b())", "([%a_][%w_%.]*)%s*=%s*function%s*(%b())"),
+			"Events: " .. unique(source, "([%a_][%w_%.]*):Connect%s*%("),
+			"Services: " .. unique(source, "GetService%(%s*[\"'](%a+)"),
+			"Requires: " .. unique(source, "require%s*(%b())"),
+			"Remote calls: " .. unique(source, "([%a_][%w_%.]*:FireServer%b())", "([%a_][%w_%.]*:InvokeServer%b())"),
+			source,
+		}, "\n")}
+	end
+	return scriptCache[obj]
+end
+local function skipped(obj) while obj and obj ~= game do if CONFIG.SKIP_SOURCE[obj.Name] then return true end obj = obj.Parent end return false end
+local function signature(member)
+	local params = {}
+	for _, p in member.Parameters or {} do params[#params + 1] = `{p.Name}: {p.Type.Name}` end
+	return `{member.Name}({table.concat(params, ", ")})`
+end
+local function apiBlocks(counts)
+	local blocks, done = {}, {}
+	for _, class in sorted(counts) do
+		local entry = api[class]
+		while entry and not done[entry.Name] do
+			done[entry.Name] = true
+			local lines = {`== {entry.Name} : {entry.Superclass}`}
+			for _, m in entry.Members do
+				if usable(m) then
+					if m.MemberType == "Property" then
+						lines[#lines + 1] = `property {m.Name}: {m.ValueType.Name}`
+					else lines[#lines + 1] = `{m.MemberType:lower()} {signature(m)}` .. (m.ReturnType and m.ReturnType.Name and " -> " .. m.ReturnType.Name or "") end
+				end
+			end
+			blocks[#blocks + 1] = table.concat(lines, "\n")
+			entry = api[entry.Superclass]
+		end
+	end
+	return #blocks > 0 and blocks or {"API dump could not be downloaded."}
+end
+local product = try(function() return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId) end) or {}
+local available = {}
+for _, name in ("decompile hookmetamethod hookfunction getcallbackvalue getconnections getnilinstances getcallingscript firesignal fireproximityprompt fireclickdetector firetouchinterest"):split(" ") do
+	available[#available + 1] = name .. "=" .. tostring(getfenv()[name] ~= nil)
+end
+local scans = 0
+local function scan()
+	local started = os.clock()
+	local tree, objects, scripts, counts, seen, total = {}, {}, {}, {}, {}, 0
+	local function register(obj)
+		if seen[obj] then return end
+		seen[obj] = true
+		local class = obj.ClassName
+		counts[class] = (counts[class] or 0) + 1
+		total += 1
+		if WAYS[class] then objects[#objects + 1] = obj end
+		if obj:IsA("LuaSourceContainer") then scripts[#scripts + 1] = obj end
+		if CONFIG.SPY and CLASSES[class] then pcall(watch, obj) end
+	end
+	local function walk(obj, depth)
+		local indent, lines = string.rep(" ", depth), {}
+		for _, child in kids(obj) do
+			if child:IsA("Player") and child ~= localPlayer then continue end
+			pause()
+			register(child)
+			local line = indent .. describe(child)
+			if #kids(child) > 0 then
+				tree[#tree + 1] = line
+				walk(child, depth + 1)
+			elseif lines[line] then
+				lines[line].n += 1
+			else tree[#tree + 1] = line lines[line] = {i = #tree, n = 1} end
+		end
+		for _, same in lines do if same.n > 1 then tree[same.i] ..= " x" .. same.n end end
+	end
+	for _, name in CONFIG.SERVICES do
+		local service = try(function() return game:GetService(name) end)
+		if service then register(service) tree[#tree + 1] = describe(service) walk(service, 1) end
+	end
+	for _, obj in getnilinstances and try(getnilinstances) or {} do pause() if try(function() return obj:IsA("LuaSourceContainer") or CLASSES[obj.ClassName] end) then register(obj) end end
+	local events = {HELP}
+	for _, obj in objects do
+		pause()
+		local target = path(obj)
+		local lines = {`== {target} [{obj.ClassName}]`}
+		for _, way in WAYS[obj.ClassName] do lines[#lines + 1] = way:gsub("%$", function() return target end) end
+		for _, signal in getconnections and SIGNALS[obj.ClassName] or {} do
+			pcall(function()
+				for _, connection in getconnections(obj[signal]) do
+					local f = connection.Function
+					if f and not ours[f] then local source, line, name = debug.info(f, "sln") lines[#lines + 1] = `listener on {signal}: {source}:{line} {name}` end
+				end
+			end)
+		end
+		events[#events + 1] = table.concat(lines, "\n")
+	end
+	scans += 1
+	local summary = {
+		`Game: {product.Name or "?"} | PlaceId: {game.PlaceId} | GameId: {game.GameId} | Version: {game.PlaceVersion}`,
+		`Creator: {game.CreatorType} {game.CreatorId}`,
+		`Description: {product.Description or "-"}`,
+		`Executor: {identifyexecutor and identifyexecutor() or "?"}`,
+		`Available: {table.concat(available, " ")}`,
+		`Update #{scans} at {os.date("%X")} | scan took {string.format("%.2f", os.clock() - started)}s | objects: {total} | scripts: {#scripts}`,
+		"Files: 01_tree (every object with properties), 02_events (ways to run), 03_calls (real calls with arguments), 04_scripts (source), 05_api (members per class)",
+		"Only client-visible data. Decompiled names may differ from the original. Tree format: Name [Class] {property; @attribute} xCount (identical objects).",
+		"Classes (count - purpose):",
+	}
+	for _, class in sorted(counts) do summary[#summary + 1] = ` {class}: {counts[class]}` .. (CLASS_INFO[class] and " - " .. CLASS_INFO[class] or "") end
+	save("00_summary", "Summary", summary)
+	save("01_tree", "Tree", tree)
+	save("02_events", "Ways to run", events)
+	save("05_api", "Class members", apiBlocks(counts))
+	if CONFIG.SCRIPTS then
+		local blocks, first = {}, {}
+		for _, obj in scripts do
+			pause()
+			if skipped(obj) then continue end
+			local data, where = analyse(obj), path(obj)
+			local header = `===== {where} [{obj.ClassName}] =====\n`
+			if data.source and first[data.source] then
+				blocks[#blocks + 1] = header .. "Same source as " .. first[data.source]
+			else if data.source then first[data.source] = where end blocks[#blocks + 1] = header .. data.body end
+		end
+		save("04_scripts", "Scripts", blocks)
+	end
+end
+local function loop(step)
+	task.spawn(function()
+		while running do local ok, message = pcall(step) if not ok and message ~= "stopped" then warn("[DexTextDump] " .. tostring(message)) end task.wait(CONFIG.INTERVAL) end
+	end)
+end
+loop(function() if dirty then dirty = false saveCalls() end end)
+loop(scan)
+print(`[DexTextDump] writing to workspace/{FOLDER} | stop: getgenv().DexDump.stop()`)
